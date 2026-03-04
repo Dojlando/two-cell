@@ -50,6 +50,10 @@ class BluetoothManager: NSObject, ObservableObject {
     /// Returns all BLE peripherals that are currently connected to macOS and expose the Battery Service.
     func refreshAvailablePeripherals() {
         availablePeripherals = centralManager.retrieveConnectedPeripherals(withServices: [batteryServiceUUID])
+        // If we have a saved peripheral but no active selection, try to restore it
+        if selectedPeripheral == nil {
+            restorePersistedPeripheral()
+        }
     }
 
     /// Select a peripheral and connect to it so we can read its battery levels.
@@ -131,10 +135,20 @@ extension BluetoothManager: CBCentralManagerDelegate {
     private func restorePersistedPeripheral() {
         guard
             let savedUUIDString = UserDefaults.standard.string(forKey: savedPeripheralUUIDKey),
-            let savedUUID = UUID(uuidString: savedUUIDString),
-            let match = availablePeripherals.first(where: { $0.identifier == savedUUID })
+            let savedUUID = UUID(uuidString: savedUUIDString)
         else { return }
-        selectPeripheral(match)
+
+        // Fast path: peripheral is already connected at the OS level
+        if let match = availablePeripherals.first(where: { $0.identifier == savedUUID }) {
+            selectPeripheral(match)
+            return
+        }
+
+        // Fallback: retrieve the known peripheral by UUID and queue a connection.
+        // CoreBluetooth will automatically connect once the device becomes available.
+        if let match = centralManager.retrievePeripherals(withIdentifiers: [savedUUID]).first {
+            selectPeripheral(match)
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
