@@ -34,11 +34,11 @@ class BluetoothManager: NSObject, ObservableObject {
 
     private var centralManager: CBCentralManager!
     private var updateTimer: Timer?
+    // Cached battery level characteristics so we can read directly without re-discovering services each poll
+    private var batteryCharacteristics: [CBCharacteristic] = []
 
-    // Flip-flop to distinguish left vs right half readings.
-    // ZMK exposes two Battery Level characteristics on the Battery Service.
-    // In practice, the first value received is the left half, the second is the right half.
-    private var isNextUpdateForRightHalf = false
+    // ZMK exposes two separate Battery Service instances (one per keyboard half),
+    // each with a single Battery Level characteristic. The first discovered is left, the second is right.
 
     override init() {
         super.init()
@@ -76,19 +76,29 @@ class BluetoothManager: NSObject, ObservableObject {
     /// Kick off a battery level read from the currently connected peripheral.
     func refreshBatteryLevel() {
         guard let peripheral = selectedPeripheral, peripheral.state == .connected else { return }
-        peripheral.discoverServices([batteryServiceUUID])
+        if batteryCharacteristics.isEmpty {
+            // First read after connect — need to discover services once
+            peripheral.discoverServices([batteryServiceUUID])
+        } else {
+            // Subsequent reads — use cached characteristics directly
+            for characteristic in batteryCharacteristics {
+                peripheral.readValue(for: characteristic)
+            }
+        }
     }
 
     // MARK: - Private helpers
 
     private func deselectCurrentPeripheral() {
+        updateTimer?.invalidate()
+        updateTimer = nil
         if let existing = selectedPeripheral {
             centralManager.cancelPeripheralConnection(existing)
         }
         selectedPeripheral = nil
+        batteryCharacteristics = []
         leftBatteryPercent = 0
         rightBatteryPercent = 0
-        isNextUpdateForRightHalf = false
         connectionState = .noKeyboardSelected
     }
 
@@ -100,21 +110,10 @@ class BluetoothManager: NSObject, ObservableObject {
     }
 
     private func timerFired() {
-        guard let peripheral = selectedPeripheral else {
-            connectionState = .noKeyboardSelected
+        guard let peripheral = selectedPeripheral, peripheral.state == .connected else {
             return
         }
-        switch peripheral.state {
-        case .disconnected:
-            connectionState = .disconnected
-            centralManager.connect(peripheral, options: nil)
-        case .connecting:
-            connectionState = .connecting
-        case .connected:
-            refreshBatteryLevel()
-        default:
-            break
-        }
+        refreshBatteryLevel()
     }
 }
 
@@ -125,10 +124,9 @@ extension BluetoothManager: CBCentralManagerDelegate {
         if central.state == .poweredOn {
             connectionState = .noKeyboardSelected
             refreshAvailablePeripherals()
-            restorePersistedPeripheral()
         } else {
+            deselectCurrentPeripheral()
             connectionState = .bluetoothUnavailable
-            selectedPeripheral = nil
         }
     }
 
@@ -153,8 +151,6 @@ extension BluetoothManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         connectionState = .connected
-        // Reset flip-flop on each fresh connection so we always start from left
-        isNextUpdateForRightHalf = false
         startUpdateTimer()
         refreshBatteryLevel()
     }
@@ -165,6 +161,9 @@ extension BluetoothManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         connectionState = .disconnected
+        updateTimer?.invalidate()
+        updateTimer = nil
+        batteryCharacteristics = []
         // Auto-reconnect
         centralManager.connect(peripheral, options: nil)
     }
@@ -184,12 +183,11 @@ extension BluetoothManager: CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard error == nil, service.uuid == batteryServiceUUID else { return }
-        // Reset flip-flop before reading so left always comes first
-        isNextUpdateForRightHalf = false
-        for characteristic in service.characteristics ?? [] {
-            if characteristic.uuid == batteryLevelCharacteristicUUID {
-                peripheral.readValue(for: characteristic)
-            }
+        // Cache discovered characteristics so subsequent polls skip service discovery
+        let newCharacteristics = (service.characteristics ?? []).filter { $0.uuid == batteryLevelCharacteristicUUID }
+        batteryCharacteristics += newCharacteristics
+        for characteristic in newCharacteristics {
+            peripheral.readValue(for: characteristic)
         }
     }
 
@@ -200,15 +198,15 @@ extension BluetoothManager: CBPeripheralDelegate {
               !data.isEmpty else { return }
 
         let batteryLevel = Int(data[0])
-        let halfName = isNextUpdateForRightHalf ? "right" : "left"
+        // Identify left vs right by the characteristic's position in the cached array
+        let isRight = batteryCharacteristics.count > 1 && characteristic === batteryCharacteristics[1]
+        let halfName = isRight ? "right" : "left"
         print("Battery level for \(halfName) half of \"\(peripheral.name ?? "unknown")\": \(batteryLevel)%")
 
-        if isNextUpdateForRightHalf {
+        if isRight {
             rightBatteryPercent = batteryLevel
         } else {
             leftBatteryPercent = batteryLevel
         }
-
-        isNextUpdateForRightHalf.toggle()
     }
 }
